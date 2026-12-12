@@ -243,3 +243,37 @@ func TestTenantMetadataFilterKeepsUnbalancedParentheses(t *testing.T) {
 }
 
 func singleton[T any](v T) []T { return []T{v} }
+
+func TestMetadataMembershipPreservesListValues(t *testing.T) {
+	cases := []struct {
+		name  string
+		input any
+		want  string
+	}{
+		{"JSON escaped space", `["\tblue\n"]`, "\tblue\n"},
+		{"JSON escaped space around digits", `["\t12"]`, "\t12"},
+		{"JSON escaped digits are text", `["\u0031\u0032"]`, "12"},
+		{"JSON escaped uppercase", `["\u0041"]`, "A"},
+		{"JSON literal edge padding is trimmed", `[" blue "]`, "blue"},
+		{"single quoted path", `['c:\\temp']`, `c:\temp`},
+		{"single quoted comma", `['blue, green']`, "blue, green"},
+		{"single quoted JSON tab", `['C:\temp']`, "c:\temp"},
+		{"double quoted path", `["c:\\temp"]`, `c:\temp`},
+		{"native list trims and lowercases", []any{"\tBlue\n"}, "blue"},
+		{"CSV trims and lowercases", " Blue ", "blue"},
+	}
+	for _, op := range []string{"in", "not in"} {
+		for _, tc := range cases {
+			t.Run(op+"/"+tc.name, func(t *testing.T) {
+				filter, err := BuildInfinityFilter([]map[string]any{{"key": "label", "op": op, "value": tc.input}}, "and")
+				if err != nil {
+					t.Fatal(err)
+				}
+				got, scoped := jsonContainsStrings(t, buildTenantMetadataFilter([]string{"kb1"}, filter))
+				if !scoped || !slices.Equal(got, []string{tc.want}) {
+					t.Fatalf("scoped = %v, operands = %q, want %q", scoped, got, tc.want)
+				}
+			})
+		}
+	}
+}

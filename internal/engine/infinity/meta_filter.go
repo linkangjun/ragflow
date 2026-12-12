@@ -174,11 +174,15 @@ func (t *MetaFilterTranslator) translateIn(key string, value interface{}, flt ma
 
 	var stringParts, numParts []string
 	for _, m := range members {
-		coerced := coerceRangeValue(m, flt)
-		if num, ok := coerceToFloat(coerced); ok {
-			numParts = append(numParts, fmt.Sprintf("JSON_CONTAINS(meta_fields, '$.%s', %v)", key, num))
-		} else if s, ok := coerced.(string); ok {
-			stringParts = append(stringParts, fmt.Sprintf("JSON_CONTAINS(meta_fields, '$.%s', %s)", key, jsonStringSQLLiteral(s)))
+		arg, isNumeric := membershipArgument(m, flt)
+		if arg == "" {
+			continue
+		}
+		part := fmt.Sprintf("JSON_CONTAINS(meta_fields, '$.%s', %s)", key, arg)
+		if isNumeric {
+			numParts = append(numParts, part)
+		} else {
+			stringParts = append(stringParts, part)
 		}
 	}
 
@@ -198,11 +202,15 @@ func (t *MetaFilterTranslator) translateNotIn(key string, value interface{}, flt
 
 	var stringParts, numParts []string
 	for _, m := range members {
-		coerced := coerceRangeValue(m, flt)
-		if num, ok := coerceToFloat(coerced); ok {
-			numParts = append(numParts, fmt.Sprintf("NOT JSON_CONTAINS(meta_fields, '$.%s', %v)", key, num))
-		} else if s, ok := coerced.(string); ok {
-			stringParts = append(stringParts, fmt.Sprintf("NOT JSON_CONTAINS(meta_fields, '$.%s', %s)", key, jsonStringSQLLiteral(s)))
+		arg, isNumeric := membershipArgument(m, flt)
+		if arg == "" {
+			continue
+		}
+		part := fmt.Sprintf("NOT JSON_CONTAINS(meta_fields, '$.%s', %s)", key, arg)
+		if isNumeric {
+			numParts = append(numParts, part)
+		} else {
+			stringParts = append(stringParts, part)
 		}
 	}
 
@@ -215,6 +223,25 @@ func (t *MetaFilterTranslator) translateNotIn(key string, value interface{}, flt
 	}
 
 	return strings.Join(conditions, " AND ")
+}
+
+// escapedMembershipString preserves a quoted list member decoded from JSON
+// escapes. The encoded text was never a number, even when its decoded value
+// consists of digits.
+type escapedMembershipString string
+
+func membershipArgument(value interface{}, flt map[string]interface{}) (arg string, numeric bool) {
+	if s, ok := value.(escapedMembershipString); ok {
+		return jsonStringSQLLiteral(string(s)), false
+	}
+	coerced := coerceRangeValue(value, flt)
+	if num, ok := coerceToFloat(coerced); ok {
+		return strconv.FormatFloat(num, 'g', -1, 64), true
+	}
+	if s, ok := coerced.(string); ok {
+		return jsonStringSQLLiteral(s), false
+	}
+	return "", false
 }
 
 func (t *MetaFilterTranslator) translateContains(key string, value interface{}, flt map[string]interface{}) (string, error) {
@@ -417,7 +444,7 @@ func csvOrList(value interface{}, flt map[string]interface{}) []interface{} {
 			for p := range parts {
 				trimmed := strings.TrimSpace(p)
 				if trimmed != "" {
-					members = append(members, strings.ToLower(trimmed))
+					members = append(members, trimmed)
 				}
 			}
 		}
@@ -442,9 +469,9 @@ func csvOrList(value interface{}, flt map[string]interface{}) []interface{} {
 }
 
 // jsonStringSQLLiteral preserves a JSON string through the Infinity SDK SQL
-// parser. Its string-constant parser unescapes backslash-quoted quotes, but
-// leaves doubled SQL apostrophes intact. JSON Unicode escapes keep quotes and
-// backslashes out of that intermediate syntax while preserving the JSON value.
+// parser. Its string-constant parser folds doubled apostrophes and leaves
+// backslash escapes unchanged. JSON Unicode escapes protect the string's
+// quotes and backslashes while preserving the value for Infinity's JSON decoder.
 // Parentheses are escaped as well: the SDK counts them when grouping a
 // filter, even inside string constants, so an unmatched one (for example
 // `O'Reilly (draft`) would break the enclosing `kb_id IN (...) AND (...)`.
@@ -529,19 +556,18 @@ func parseJSONArray(s string) []interface{} {
 		if p == "" {
 			continue
 		}
-		if len(p) >= 2 {
-			if p[0] == '"' && p[len(p)-1] == '"' {
-				// Decode JSON escapes (e.g. `\"`, `\\`, `\u00e9`) so the member
-				// reaches the literal encoder as its real value rather than
-				// with the escapes from the array text still attached.
+		if len(p) >= 2 && (p[0] == '"' || p[0] == '\'') && p[0] == p[len(p)-1] {
+			p = strings.TrimSpace(p[1 : len(p)-1])
+			if strings.ContainsRune(p, '\\') {
+				// Normalize the encoded text before decoding. This preserves
+				// whitespace and case specified by escapes, while plain text
+				// still goes through ordinary membership normalization.
 				var decoded string
-				if err := json.Unmarshal([]byte(p), &decoded); err == nil {
-					p = decoded
-				} else {
-					p = p[1 : len(p)-1]
+				encoded := `"` + strings.ToLower(p) + `"`
+				if err := json.Unmarshal([]byte(encoded), &decoded); err == nil {
+					result = append(result, escapedMembershipString(decoded))
+					continue
 				}
-			} else if p[0] == '\'' && p[len(p)-1] == '\'' {
-				p = p[1 : len(p)-1]
 			}
 		}
 		result = append(result, p)
